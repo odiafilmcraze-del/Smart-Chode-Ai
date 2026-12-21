@@ -16,8 +16,7 @@ public:
 
     void releaseResources() override;
 
-    bool isBusesLayoutSupported(
-        const BusesLayout& layouts) const override;
+    bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
 
     void processBlock(
         juce::AudioBuffer<float>& buffer,
@@ -72,11 +71,9 @@ public:
         return {};
     }
 
-    void changeProgramName(
-        int, const juce::String&) override {}
+    void changeProgramName(int, const juce::String&) override {}
 
-    void getStateInformation(
-        juce::MemoryBlock& destData) override;
+    void getStateInformation(juce::MemoryBlock& destData) override;
 
     void setStateInformation(
         const void* data,
@@ -111,9 +108,9 @@ public:
         selectedMinor = newMinor;
     }
 
-    void setStyle(int s)
+    void setStyle(int style)
     {
-        selectedStyle = s;
+        selectedStyle = style;
     }
 
 private:
@@ -157,6 +154,5 @@ private:
         int chordComplexity,
         double bpm);
 
-    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(
-        SmartChodeAudioProcessor
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SmartChodeAudioProcessor)
 };
