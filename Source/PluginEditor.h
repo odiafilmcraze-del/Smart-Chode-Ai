@@ -2,127 +2,69 @@
 #pragma once
 
 #include <JuceHeader.h>
-#include <vector>
+#include "PluginProcessor.h"
 
-class SmartChodeAudioProcessor final : public juce::AudioProcessor
+class SmartChodeAudioProcessorEditor final
+    : public juce::AudioProcessorEditor,
+      private juce::FileDragAndDropTarget
 {
 public:
 
-    SmartChodeAudioProcessor();
-    ~SmartChodeAudioProcessor() override = default;
+    explicit SmartChodeAudioProcessorEditor(
+        SmartChodeAudioProcessor& processor);
 
-    void prepareToPlay(double, int) override;
-    void releaseResources() override;
+    ~SmartChodeAudioProcessorEditor() override = default;
 
-    bool isBusesLayoutSupported(const BusesLayout&) const override;
+    void paint(juce::Graphics& g) override;
 
-    void processBlock(
-        juce::AudioBuffer<float>&,
-        juce::MidiBuffer&) override;
-
-    juce::AudioProcessorEditor* createEditor() override;
-
-    bool hasEditor() const override { return true; }
-
-    const juce::String getName() const override
-    {
-        return JucePlugin_Name;
-    }
-
-    bool acceptsMidi() const override { return true; }
-    bool producesMidi() const override { return false; }
-    bool isMidiEffect() const override { return false; }
-
-    double getTailLengthSeconds() const override { return 0.0; }
-
-    int getNumPrograms() override { return 1; }
-    int getCurrentProgram() override { return 0; }
-
-    void setCurrentProgram(int) override {}
-
-    const juce::String getProgramName(int) override
-    {
-        return {};
-    }
-
-    void changeProgramName(int, const juce::String&) override {}
-
-    void getStateInformation(juce::MemoryBlock&) override;
-
-    void setStateInformation(const void*, int) override;
-
-    bool loadAndAnalyzeVocal(
-        const juce::File& file,
-        int key,
-        bool minor,
-        int style,
-        int chordComplexity,
-        bool melodyMode,
-        juce::String& status);
-
-    juce::MidiMessageSequence getGeneratedMidi() const;
-
-    juce::String getDetectedInfo() const;
-
-    void setMode(bool melodyMode)
-    {
-        melodyModeEnabled = melodyMode;
-    }
-
-    bool isMelodyMode() const
-    {
-        return melodyModeEnabled;
-    }
-
-    void setManualScale(int newKey, bool newMinor)
-    {
-        selectedKey = newKey;
-        selectedMinor = newMinor;
-    }
-
-    void setStyle(int s)
-    {
-        selectedStyle = s;
-    }
+    void resized() override;
 
 private:
 
-    juce::MidiMessageSequence generatedMidi;
+    SmartChodeAudioProcessor& audioProcessor;
 
-    juce::String detectedInfo =
-        "Load a vocal file and press Play";
+    juce::TextButton chordMode { "Chord Mode" };
+    juce::TextButton melodyMode { "Melody + Chord" };
 
-    bool melodyModeEnabled = false;
+    juce::TextButton loadButton { "Load Vocal" };
+    juce::TextButton playButton { "Play" };
 
-    int selectedKey = 0;
-    bool selectedMinor = false;
-    int selectedStyle = 0;
-    int selectedComplexity = 1;
+    juce::TextButton exportButton { "Export MIDI" };
+    juce::TextButton dragButton { "Drag MIDI to DAW" };
 
-    juce::AudioBuffer<float> previewBuffer;
+    juce::TextButton settingsButton { "Settings" };
 
-    double previewSampleRate = 44100.0;
+    juce::ComboBox keyBox;
+    juce::ComboBox scaleBox;
+    juce::ComboBox styleBox;
+    juce::ComboBox complexityBox;
 
-    int previewPosition = 0;
+    juce::Label statusLabel;
+    juce::Label infoLabel;
+    juce::Label brandLabel;
 
-    bool previewing = false;
+    juce::File loadedFile;
 
-    static int midiNoteToPitchClass(int note)
-    {
-        return (note % 12 + 12) % 12;
-    }
+    bool melodySelected = false;
 
-    static juce::String noteName(int pc);
+    bool isInterestedInFileDrag(
+        const juce::StringArray& files) override;
 
-    void buildChordMidi(
-        const std::vector<int>& detectedNotes,
-        bool includeMelody,
-        int key,
-        bool minor,
-        int style,
-        int chordComplexity,
-        double bpm);
+    void filesDropped(
+        const juce::StringArray& files,
+        int x,
+        int y) override;
+
+    void loadFile(const juce::File& file);
+
+    void exportMidi();
+
+    void configureButton(
+        juce::TextButton& button,
+        juce::Colour colour);
+
+    void updateStatus(const juce::String& message);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(
-        SmartChodeAudioProcessor)
+        SmartChodeAudioProcessorEditor)
 };
