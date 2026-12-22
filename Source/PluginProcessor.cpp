@@ -1,48 +1,61 @@
 
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+
 #include <numeric>
 #include <cmath>
-#include <vector>
+#include <algorithm>
 #include <array>
+#include <vector>
 
 SmartChodeAudioProcessor::SmartChodeAudioProcessor()
 #ifndef JucePlugin_PreferredChannelConfigurations
-    : AudioProcessor(BusesProperties().withOutput(
-        "Output",
-        juce::AudioChannelSet::stereo(),
-        true))
+    : AudioProcessor(
+        BusesProperties()
+            .withOutput(
+                "Output",
+                juce::AudioChannelSet::stereo(),
+                true))
 #endif
 {
 }
 
-void SmartChodeAudioProcessor::prepareToPlay(double, int) {}
+void SmartChodeAudioProcessor::prepareToPlay(
+    double sampleRate,
+    int samplesPerBlock)
+{
+    juce::ignoreUnused(samplesPerBlock);
 
-void SmartChodeAudioProcessor::releaseResources() {}
+    currentSampleRate = sampleRate;
 
-// FIX: Editor implementation
+    for (auto& voice : synthVoices)
+        voice = SynthVoice{};
+}
+
+void SmartChodeAudioProcessor::releaseResources()
+{
+    for (auto& voice : synthVoices)
+        voice = SynthVoice{};
+}
+
+bool SmartChodeAudioProcessor::isBusesLayoutSupported(
+    const BusesLayout& layouts) const
+{
+    const auto output = layouts.getMainOutputChannelSet();
+
+    return output == juce::AudioChannelSet::mono()
+        || output == juce::AudioChannelSet::stereo();
+}
+
 juce::AudioProcessorEditor*
 SmartChodeAudioProcessor::createEditor()
 {
     return new SmartChodeAudioProcessorEditor(*this);
 }
 
-bool SmartChodeAudioProcessor::isBusesLayoutSupported(
-    const BusesLayout& layouts) const
-{
-    return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::mono()
-        || layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
-}
-
-juce::String SmartChodeAudioProcessor::noteName(int pc)
-{
-    static const char* names[] = {
-        "C", "C#", "D", "D#", "E", "F",
-        "F#", "G", "G#", "A", "A#", "B"
-    };
-
-    return names[(pc % 12 + 12) % 12];
-}
+// =====================================================
+// AUDIO + MIDI PROCESSING
+// =====================================================
 
 void SmartChodeAudioProcessor::processBlock(
     juce::AudioBuffer<float>& buffer,
@@ -50,14 +63,169 @@ void SmartChodeAudioProcessor::processBlock(
 {
     juce::ScopedNoDenormals noDenormals;
 
-    for (int ch = getTotalNumInputChannels();
-         ch < getTotalNumOutputChannels(); ++ch)
+    buffer.clear();
+
+    if (currentSampleRate <= 0.0)
+        return;
+
+    juce::MidiBuffer::Iterator iterator(midi);
+
+    juce::MidiMessage message;
+    int eventPosition = 0;
+
+    bool hasEvent =
+        iterator.getNextEvent(message, eventPosition);
+
+    const int numSamples = buffer.getNumSamples();
+
+    const float attackRate =
+        1.0f / (float)(currentSampleRate * 0.01);
+
+    const float releaseRate =
+        1.0f / (float)(currentSampleRate * 0.25);
+
+    for (int sample = 0; sample < numSamples; ++sample)
     {
-        buffer.clear(ch, 0, buffer.getNumSamples());
+        // Handle MIDI events at the correct sample position
+        while (hasEvent && eventPosition <= sample)
+        {
+            if (message.isNoteOn())
+            {
+                const int note = message.getNoteNumber();
+
+                SynthVoice* selectedVoice = nullptr;
+
+                // Find an unused voice
+                for (auto& voice : synthVoices)
+                {
+                    if (!voice.active)
+                    {
+                        selectedVoice = &voice;
+                        break;
+                    }
+                }
+
+                // Voice stealing if all voices are busy
+                if (selectedVoice == nullptr)
+                    selectedVoice = &synthVoices[0];
+
+                selectedVoice->active = true;
+                selectedVoice->releasing = false;
+                selectedVoice->note = note;
+                selectedVoice->phase = 0.0;
+
+                selectedVoice->frequency =
+                    juce::MidiMessage::getMidiNoteInHertz(note);
+
+                selectedVoice->velocity =
+                    message.getFloatVelocity();
+
+                selectedVoice->envelope = 0.0f;
+            }
+            else if (message.isNoteOff())
+            {
+                const int note = message.getNoteNumber();
+
+                for (auto& voice : synthVoices)
+                {
+                    if (voice.active && voice.note == note)
+                        voice.releasing = true;
+                }
+            }
+            else if (message.isAllNotesOff()
+                     || message.isAllSoundOff())
+            {
+                for (auto& voice : synthVoices)
+                    voice.releasing = true;
+            }
+
+            hasEvent =
+                iterator.getNextEvent(message, eventPosition);
+        }
+
+        float output = 0.0f;
+
+        // Render all active voices
+        for (auto& voice : synthVoices)
+        {
+            if (!voice.active)
+                continue;
+
+            // Attack envelope
+            if (!voice.releasing)
+            {
+                voice.envelope = juce::jmin(
+                    1.0f,
+                    voice.envelope + attackRate);
+            }
+            else
+            {
+                // Release envelope
+                voice.envelope -= releaseRate;
+
+                if (voice.envelope <= 0.0f)
+                {
+                    voice = SynthVoice{};
+                    continue;
+                }
+            }
+
+            const double increment =
+                juce::MathConstants<double>::twoPi
+                * voice.frequency / currentSampleRate;
+
+            voice.phase += increment;
+
+            if (voice.phase >=
+                juce::MathConstants<double>::twoPi)
+            {
+                voice.phase -=
+                    juce::MathConstants<double>::twoPi;
+            }
+
+            // Sine wave oscillator
+            const float sound =
+                (float)std::sin(voice.phase);
+
+            output += sound
+                * voice.envelope
+                * voice.velocity
+                * 0.18f;
+        }
+
+        output = juce::jlimit(-0.95f, 0.95f, output);
+
+        // Stereo / mono output
+        for (int channel = 0;
+             channel < buffer.getNumChannels();
+             ++channel)
+        {
+            buffer.setSample(channel, sample, output);
+        }
     }
 
-    juce::ignoreUnused(midi);
+    // This is a synthesizer, not a MIDI output effect.
+    midi.clear();
 }
+
+// =====================================================
+// NOTE NAMES
+// =====================================================
+
+juce::String SmartChodeAudioProcessor::noteName(int pc)
+{
+    static const char* names[] =
+    {
+        "C", "C#", "D", "D#", "E", "F",
+        "F#", "G", "G#", "A", "A#", "B"
+    };
+
+    return names[(pc % 12 + 12) % 12];
+}
+
+// =====================================================
+// VOCAL ANALYSIS
+// =====================================================
 
 bool SmartChodeAudioProcessor::loadAndAnalyzeVocal(
     const juce::File& file,
@@ -68,6 +236,12 @@ bool SmartChodeAudioProcessor::loadAndAnalyzeVocal(
     bool melodyMode,
     juce::String& status)
 {
+    if (!file.existsAsFile())
+    {
+        status = "Audio file does not exist";
+        return false;
+    }
+
     juce::AudioFormatManager manager;
     manager.registerBasicFormats();
 
@@ -80,7 +254,8 @@ bool SmartChodeAudioProcessor::loadAndAnalyzeVocal(
         return false;
     }
 
-    const int channels = juce::jmin(2, (int)reader->numChannels);
+    const int channels =
+        juce::jmin(2, (int)reader->numChannels);
 
     const int sampleCount = (int)juce::jmin(
         (juce::int64)reader->lengthInSamples,
@@ -94,10 +269,21 @@ bool SmartChodeAudioProcessor::loadAndAnalyzeVocal(
 
     juce::AudioBuffer<float> audio(channels, sampleCount);
 
-    reader->read(
-        &audio, 0, sampleCount, 0, true, channels > 1);
+    audio.clear();
 
-    previewBuffer = audio;
+    if (!reader->read(
+            &audio,
+            0,
+            sampleCount,
+            0,
+            true,
+            channels > 1))
+    {
+        status = "Could not decode audio file";
+        return false;
+    }
+
+    previewBuffer.makeCopyOf(audio);
     previewSampleRate = reader->sampleRate;
     previewPosition = 0;
     previewing = false;
@@ -112,24 +298,33 @@ bool SmartChodeAudioProcessor::loadAndAnalyzeVocal(
 
     for (int i = 0; i < sampleCount; ++i)
     {
-        float v = 0.0f;
+        float value = 0.0f;
 
         for (int c = 0; c < channels; ++c)
-            v += audio.getSample(c, i);
+            value += audio.getSample(c, i);
 
-        mono[(size_t)i] = v / (float)channels;
+        mono[(size_t)i] = value / (float)channels;
     }
 
+    const int minLag = juce::jmax(
+        1, (int)(reader->sampleRate / 1000.0));
+
+    const int maxLag = juce::jmin(
+        window - 1,
+        (int)(reader->sampleRate / 70.0));
+
     for (int start = 0;
-         start + window < sampleCount;
+         start + window <= sampleCount;
          start += hop)
     {
         double energy = 0.0;
 
         for (int i = 0; i < window; i += 4)
         {
-            const float s = mono[(size_t)(start + i)];
-            energy += s * s;
+            const float value =
+                mono[(size_t)(start + i)];
+
+            energy += value * value;
         }
 
         if (energy < 0.002)
@@ -138,25 +333,24 @@ bool SmartChodeAudioProcessor::loadAndAnalyzeVocal(
         int bestLag = 0;
         double bestCorr = 0.0;
 
-        const int minLag =
-            (int)(reader->sampleRate / 1000.0);
-
-        const int maxLag =
-            (int)(reader->sampleRate / 70.0);
-
-        for (int lag = minLag; lag <= maxLag; ++lag)
+        for (int lag = minLag;
+             lag <= maxLag;
+             ++lag)
         {
-            double corr = 0.0;
+            double correlation = 0.0;
 
-            for (int i = 0; i < window - lag; i += 8)
+            for (int i = 0;
+                 i < window - lag;
+                 i += 8)
             {
-                corr += mono[(size_t)(start + i)]
-                      * mono[(size_t)(start + i + lag)];
+                correlation +=
+                    mono[(size_t)(start + i)]
+                    * mono[(size_t)(start + i + lag)];
             }
 
-            if (corr > bestCorr)
+            if (correlation > bestCorr)
             {
-                bestCorr = corr;
+                bestCorr = correlation;
                 bestLag = lag;
             }
         }
@@ -166,69 +360,69 @@ bool SmartChodeAudioProcessor::loadAndAnalyzeVocal(
             const double hz =
                 reader->sampleRate / (double)bestLag;
 
-            const int note = (int)std::round(
-                69.0 + 12.0 * std::log2(hz / 440.0));
-
-            if (note >= 36 && note <= 96)
-                notes.push_back(note);
-        }
-    }
-
-    selectedKey = key;
-    selectedMinor = minor;
-    selectedStyle = style;
-    selectedComplexity = chordComplexity;
-    melodyModeEnabled = melodyMode;
-
-    std::array<int, 12> histogram{};
-
-    for (int n : notes)
-        histogram[(size_t)midiNoteToPitchClass(n)]++;
-
-    int detectedKey = key;
-
-    if (std::accumulate(
-        histogram.begin(), histogram.end(), 0) > 0)
-    {
-        int best = -1;
-
-        for (int pc = 0; pc < 12; ++pc)
-        {
-            if (histogram[(size_t)pc] > best)
+            if (hz > 0.0)
             {
-                best = histogram[(size_t)pc];
-                detectedKey = pc;
+                const int note = (int)std::round(
+                    69.0 + 12.0 * std::log2(hz / 440.0));
+
+                if (note >= 36 && note <= 96)
+                    notes.push_back(note);
             }
         }
     }
 
-    juce::ignoreUnused(detectedKey);
+    selectedKey = juce::jlimit(0, 11, key);
+    selectedMinor = minor;
+    selectedStyle = juce::jlimit(0, 3, style);
+    selectedComplexity = juce::jlimit(
+        0, 1, chordComplexity);
 
-    const double bpm = 120.0;
+    melodyModeEnabled = melodyMode;
+
+    std::array<int, 12> histogram{};
+
+    for (int note : notes)
+        histogram[(size_t)midiNoteToPitchClass(note)]++;
+
+    int detectedKey = selectedKey;
+    int bestCount = -1;
+
+    for (int pc = 0; pc < 12; ++pc)
+    {
+        if (histogram[(size_t)pc] > bestCount)
+        {
+            bestCount = histogram[(size_t)pc];
+            detectedKey = pc;
+        }
+    }
 
     buildChordMidi(
         notes,
         melodyMode,
-        key,
-        minor,
-        style,
-        chordComplexity,
-        bpm);
+        selectedKey,
+        selectedMinor,
+        selectedStyle,
+        selectedComplexity,
+        120.0);
 
     detectedInfo =
-        "Manual key: " + noteName(key)
-        + (minor ? " Minor" : " Major")
+        "Manual key: " + noteName(selectedKey)
+        + (selectedMinor ? " Minor" : " Major")
+        + " | Estimated key: " + noteName(detectedKey)
         + " | Pitch frames: " + juce::String((int)notes.size())
-        + " | Generated: "
-        + juce::String((int)generatedMidi.getNumEvents())
-        + " MIDI events";
+        + " | Generated MIDI events: "
+        + juce::String((int)generatedMidi.getNumEvents());
 
     status = notes.empty()
         ? "Loaded; no clear pitch detected"
-        : "Vocal analyzed (basic pitch estimate)";
+        : "Vocal analysis completed";
 
     return true;
 }
+
+// =====================================================
+// CHORD AND MELODY MIDI GENERATION
+// =====================================================
 
 void SmartChodeAudioProcessor::buildChordMidi(
     const std::vector<int>& notes,
@@ -240,6 +434,11 @@ void SmartChodeAudioProcessor::buildChordMidi(
     double bpm)
 {
     generatedMidi.clear();
+
+    bpm = juce::jlimit(40.0, 240.0, bpm);
+
+    key = juce::jlimit(0, 11, key);
+    style = juce::jlimit(0, 3, style);
 
     const double beat = 60.0 / bpm;
 
@@ -269,16 +468,14 @@ void SmartChodeAudioProcessor::buildChordMidi(
         const bool isMinor =
             minor
             ? (degree == 0 || degree == 2 || degree == 3)
-            : (degree == 2 || degree == 3 || degree == 6);
+            : (degree == 1 || degree == 2 || degree == 5);
 
         std::vector<int> intervals;
 
-        if (degree == 1 && !minor)
-            intervals = { 0, 4, 7 };
+        if (isMinor)
+            intervals = { 0, 3, 7 };
         else
-            intervals = isMinor
-                ? std::vector<int>{ 0, 3, 7 }
-                : std::vector<int>{ 0, 4, 7 };
+            intervals = { 0, 4, 7 };
 
         if (chordComplexity > 0)
         {
@@ -299,27 +496,20 @@ void SmartChodeAudioProcessor::buildChordMidi(
                 intervals = { 0, 4, 7, 11 };
 
             if (style == 1)
-            {
-                intervals = isMinor
-                    ? std::vector<int>{ 0, 3, 7, 10, 14 }
-                    : std::vector<int>{ 0, 4, 7, 11, 14 };
-            }
-            else if (style == 2)
-            {
                 intervals.push_back(14);
-            }
+            else if (style == 2)
+                intervals.push_back(14);
             else if (style == 3)
-            {
                 intervals.push_back(17);
-            }
         }
 
         const double start = bar * 4.0 * beat;
+        const double end = start + 3.8 * beat;
 
-        for (int n = 0; n < (int)intervals.size(); ++n)
+        for (int interval : intervals)
         {
             const int pitch =
-                root + intervals[(size_t)n];
+                juce::jlimit(0, 127, root + interval);
 
             generatedMidi.addEvent(
                 juce::MidiMessage::noteOn(
@@ -328,7 +518,7 @@ void SmartChodeAudioProcessor::buildChordMidi(
 
             generatedMidi.addEvent(
                 juce::MidiMessage::noteOff(1, pitch),
-                start + 3.8 * beat);
+                end);
         }
     }
 
@@ -336,15 +526,18 @@ void SmartChodeAudioProcessor::buildChordMidi(
     {
         double time = 0.0;
 
-        for (int n : notes)
+        for (int note : notes)
         {
+            const int pitch =
+                juce::jlimit(0, 127, note);
+
             generatedMidi.addEvent(
                 juce::MidiMessage::noteOn(
-                    2, n, (juce::uint8)82),
+                    2, pitch, (juce::uint8)82),
                 time);
 
             generatedMidi.addEvent(
-                juce::MidiMessage::noteOff(2, n),
+                juce::MidiMessage::noteOff(2, pitch),
                 time + 0.45 * beat);
 
             time += beat * 0.5;
@@ -353,6 +546,10 @@ void SmartChodeAudioProcessor::buildChordMidi(
 
     generatedMidi.updateMatchedPairs();
 }
+
+// =====================================================
+// GETTERS
+// =====================================================
 
 juce::MidiMessageSequence
 SmartChodeAudioProcessor::getGeneratedMidi() const
@@ -365,6 +562,10 @@ SmartChodeAudioProcessor::getDetectedInfo() const
 {
     return detectedInfo;
 }
+
+// =====================================================
+// SAVE PLUGIN SETTINGS
+// =====================================================
 
 void SmartChodeAudioProcessor::getStateInformation(
     juce::MemoryBlock& destData)
@@ -382,15 +583,24 @@ void SmartChodeAudioProcessor::setStateInformation(
     const void* data,
     int sizeInBytes)
 {
-    juce::MemoryInputStream stream(
-        data, (size_t)sizeInBytes, false);
+    if (data == nullptr || sizeInBytes < 14)
+        return;
 
-    selectedKey = stream.readInt();
+    juce::MemoryInputStream stream(
+        data,
+        (size_t)sizeInBytes,
+        false);
+
+    selectedKey = juce::jlimit(0, 11, stream.readInt());
     selectedMinor = stream.readBool();
-    selectedStyle = stream.readInt();
-    selectedComplexity = stream.readInt();
+    selectedStyle = juce::jlimit(0, 3, stream.readInt());
+    selectedComplexity = juce::jlimit(0, 1, stream.readInt());
     melodyModeEnabled = stream.readBool();
 }
+
+// =====================================================
+// JUCE PLUGIN ENTRY POINT
+// =====================================================
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
